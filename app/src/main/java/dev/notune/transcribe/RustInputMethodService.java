@@ -1,5 +1,6 @@
 package dev.notune.transcribe;
 
+import dev.notune.transcribe.KeyboardReturnPolicy.EditorSnapshot;
 import android.inputmethodservice.InputMethodService;
 import android.view.LayoutInflater;
 import android.view.View;
@@ -14,6 +15,7 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.util.Log;
+import android.util.AtomicFile;
 import android.content.Context;
 import android.content.pm.PackageManager;
 import android.view.MotionEvent;
@@ -21,6 +23,8 @@ import android.view.inputmethod.EditorInfo;
 import android.content.res.ColorStateList;
 import android.view.ContextThemeWrapper;
 import java.io.File;
+import java.io.FileNotFoundException;
+import java.io.FileOutputStream;
 
 import com.google.android.material.color.DynamicColors;
 import com.google.android.material.color.MaterialColors;
@@ -77,20 +81,21 @@ public class RustInputMethodService extends InputMethodService {
     // a genuine hidden -> shown transition, or a cursor tap starts a
     // recording the user never asked for.
     private boolean windowVisible = false;
-    // Transcribed text waiting to be committed because no editor was focused
-    // when transcription finished. This happens on long transcribes where the
-    // target field (e.g. a web field in Firefox/Gemini) drops focus while we
-    // process audio. Flushed from onStartInputView once a field is focused
-    // again so the text is never lost.
-    private String pendingCommitText = null;
-    // A commit that threw or changed readable text unexpectedly may already
-    // have reached the editor. Keep it for recovery, but never replay it.
-    private boolean pendingCommitMayBeSent = false;
+    private PendingDictationDraft pendingDraft;
+    private AtomicFile pendingDraftFile;
+    private String recoveryReadError;
+    private String recoveryMessage;
+    private View recoveryPanel;
+    private Button insertButton;
+    private Button copyButton;
+    private Button discardButton;
 
     @Override
     public void onCreate() {
         super.onCreate();
         mainHandler = new Handler(Looper.getMainLooper());
+        pendingDraftFile = new AtomicFile(new File(getNoBackupFilesDir(), "pending-dictation"));
+        pendingDraft = readPendingDraft();
         Log.d(TAG, "Service onCreate");
         try {
             initNative(this);
@@ -140,6 +145,14 @@ public class RustInputMethodService extends InputMethodService {
             spaceButton = view.findViewById(R.id.ime_space);
             enterButton = view.findViewById(R.id.ime_enter);
             switchKeyboardButton = view.findViewById(R.id.ime_switch_keyboard);
+            recoveryPanel = view.findViewById(R.id.ime_recovery_panel);
+            insertButton = view.findViewById(R.id.ime_recovery_insert);
+            copyButton = view.findViewById(R.id.ime_recovery_copy);
+            discardButton = view.findViewById(R.id.ime_recovery_discard);
+
+            insertButton.setOnClickListener(v -> insertPendingDraft());
+            copyButton.setOnClickListener(v -> copyPendingDraft());
+            discardButton.setOnClickListener(v -> discardPendingDraft());
 
             switchKeyboardButton.setOnClickListener(v -> {
                 if (isRecording) {
@@ -396,8 +409,8 @@ public class RustInputMethodService extends InputMethodService {
                 }
                 updateRecordButtonUI(false);
             } else {
-                // Default: keep recording in the background. The transcription
-                // is committed on return (or held in pendingCommitText).
+                // Default: keep recording in the background. If the target is
+                // unavailable at completion, the result becomes a saved draft.
                 return;
             }
         }
@@ -438,9 +451,7 @@ public class RustInputMethodService extends InputMethodService {
             // padding (otherwise the bottom key row is cut off).
             rebuilt.requestApplyInsets();
         }
-        // A field is focused and the input connection is live again — commit any
-        // text that finished transcribing while nothing was focused.
-        flushPendingText();
+        renderRecovery();
     }
 
     @Override
@@ -551,6 +562,7 @@ public class RustInputMethodService extends InputMethodService {
         if (hintView != null && !isRecording) {
             hintView.setText(noModel ? R.string.ime_no_model_hint : R.string.ime_tap_to_record);
         }
+        renderRecovery();
     }
 
     // Called from Rust
@@ -568,24 +580,24 @@ public class RustInputMethodService extends InputMethodService {
             }
             String committed = text + " ";
             pendingAutomaticSwitchBack = isSwitchBackEnabled();
-            InputConnection ic = getCurrentInputConnection();
-            KeyboardReturnPolicy.InsertionResult insertion =
-                    KeyboardReturnPolicy.InsertionResult.NOT_SENT;
-            if (inputActive && ic != null) {
-                insertion = commitTranscribedText(ic, committed);
-            }
-            if (insertion != KeyboardReturnPolicy.InsertionResult.ACCEPTED) {
-                // Preserve unconfirmed text. Only a commit known not to have been
-                // sent may be replayed when an editor gains focus again.
-                pendingCommitText = committed;
-                pendingCommitMayBeSent =
-                        insertion == KeyboardReturnPolicy.InsertionResult.POSSIBLY_SENT;
-                if (pendingCommitMayBeSent) pendingAutomaticSwitchBack = false;
+            pendingDraft = pendingDraft == null
+                    ? new PendingDictationDraft(PendingDictationDraft.PENDING, committed)
+                    : pendingDraft.stageCurrent(committed);
+            boolean staged = writePendingDraft(pendingDraft);
+            boolean accepted = false;
+            if (!staged) {
+                recoveryMessage = "Could not save the latest dictation";
+            } else if (inputActive && getCurrentInputConnection() != null) {
+                recoveryMessage = pendingDraft.savedText.isEmpty()
+                        ? null : "Older dictation stays saved";
+                accepted = commitPendingDraft(false);
             }
             releaseAudioFocus();
             updateRecordButtonUI(false);
             if (statusView != null) statusView.setText(R.string.ime_tap_to_record);
-            finishSwitchBack(insertion == KeyboardReturnPolicy.InsertionResult.ACCEPTED);
+            updateUiState();
+            finishSwitchBack(accepted);
+            pendingAutomaticSwitchBack = false;
         });
     }
 
@@ -611,83 +623,229 @@ public class RustInputMethodService extends InputMethodService {
         return TextFitter.fit(text, before, after, kind, caps).inserted();
     }
 
-    // Commits transcribed text into the active input connection, optionally
-    // selecting it afterwards (select_transcription setting).
-    private KeyboardReturnPolicy.InsertionResult commitTranscribedText(
-            InputConnection ic, String committed) {
-        committed = fitToEditor(ic, committed);
-        KeyboardReturnPolicy.EditorSnapshot before = readEditorSnapshot(ic);
-        boolean commitReturned;
+    /**
+     * Inserts the retained dictation. Returns true only when the editor
+     * confirmed the insertion; otherwise the text stays saved for recovery.
+     */
+    private boolean commitPendingDraft(boolean includeSaved) {
+        if (pendingDraft == null) return false;
+        if (!includeSaved && (!pendingDraft.hasCurrent() || pendingDraft.text.isEmpty())) return false;
+        String textToCommit = includeSaved ? pendingDraft.recoveryText() : pendingDraft.text;
+        if (textToCommit.isEmpty()) return false;
+        InputConnection ic = getCurrentInputConnection();
+        if (!inputActive || ic == null) {
+            recoveryMessage = "No text field is available";
+            renderRecovery();
+            return false;
+        }
+
+        PendingDictationDraft original = pendingDraft;
+        PendingDictationDraft attempted = includeSaved
+                ? original.asSingleAttempt()
+                : original.withState(PendingDictationDraft.ATTEMPTED);
+        pendingDraft = attempted;
+        if (!writePendingDraft(attempted)) {
+            pendingDraft = original;
+            recoveryMessage = "Could not save the insertion attempt. Text was not sent.";
+            renderRecovery();
+            return false;
+        }
+
+        String inserted = fitToEditor(ic, attempted.text);
+        EditorSnapshot before = readEditorSnapshot(ic);
+        boolean accepted;
         try {
-            commitReturned = ic.commitText(committed, 1);
+            accepted = ic.commitText(inserted, 1);
         } catch (Throwable t) {
-            Log.w(TAG, "Text insertion may have reached the editor", t);
-            return KeyboardReturnPolicy.classifyInsertion(
-                    false, true, before, null, committed);
+            Log.w(TAG, "editor commit failed", t);
+            recoveryMessage = "Editor write failed; text may already be inserted";
+            renderRecovery();
+            return false;
+        }
+        if (!accepted) {
+            pendingDraft = original;
+            writePendingDraft(original);
+            recoveryMessage = "Editor rejected dictated text";
+            renderRecovery();
+            return false;
         }
 
-        if (!commitReturned) Log.w(TAG, "Editor rejected transcribed text");
-        KeyboardReturnPolicy.EditorSnapshot after = readEditorSnapshot(ic);
-        KeyboardReturnPolicy.InsertionResult result =
-                KeyboardReturnPolicy.classifyInsertion(
-                        commitReturned, false, before, after, committed);
-        if (result == KeyboardReturnPolicy.InsertionResult.POSSIBLY_SENT) {
-            Log.w(TAG, "Editor did not confirm transcribed text");
-            return result;
-        }
-        if (result == KeyboardReturnPolicy.InsertionResult.NOT_SENT) {
-            return result;
+        EditorSnapshot after = readEditorSnapshot(ic);
+        if (!EditorSnapshot.isConfirmedCommit(before, after, inserted)) {
+            recoveryMessage = "Editor did not confirm the write; text may already be inserted";
+            renderRecovery();
+            return false;
         }
 
-        if (!pendingSwitchBack && !pendingAutomaticSwitchBack
-                && after != null
-                && new File(getFilesDir(), "select_transcription").exists()) {
-            try {
-                if (!after.hasValidSelection()) return result;
-                int end = after.globalSelectionStart();
-                int start = end - committed.length();
-                if (start >= 0) {
-                    ic.setSelection(start, end);
-                }
-            } catch (Throwable t) {
-                Log.w(TAG, "Could not select transcribed text", t);
+        selectTranscriptionIfEnabled(ic, inserted, after);
+        if (includeSaved) {
+            if (clearPendingDraft()) recoveryMessage = null;
+            return true;
+        }
+
+        PendingDictationDraft remaining = attempted.withoutCurrent();
+        if (remaining.isEmpty()) {
+            if (clearPendingDraft()) recoveryMessage = null;
+        } else {
+            pendingDraft = remaining;
+            if (writePendingDraft(remaining)) {
+                recoveryMessage = "Older dictation stays saved";
+                renderRecovery();
+            } else {
+                pendingDraft = attempted;
+                recoveryMessage = "Could not clear the delivered copy; it may be shown again";
+                renderRecovery();
             }
         }
-        return result;
+        return true;
     }
 
-    private KeyboardReturnPolicy.EditorSnapshot readEditorSnapshot(InputConnection ic) {
+    // Highlights the inserted text so one backspace removes it
+    // (select_transcription setting).
+    private void selectTranscriptionIfEnabled(
+            InputConnection ic, String committed, EditorSnapshot snapshot) {
+        if (pendingSwitchBack || pendingAutomaticSwitchBack
+                || !new File(getFilesDir(), "select_transcription").exists()) return;
+        if (snapshot == null || !snapshot.hasValidSelection()) return;
+        int end = snapshot.globalSelectionStart();
+        int start = end - committed.length();
+        if (start < 0) return;
+        try {
+            ic.setSelection(start, end);
+        } catch (Throwable t) {
+            Log.w(TAG, "Could not select transcribed text", t);
+        }
+    }
+
+    private EditorSnapshot readEditorSnapshot(InputConnection ic) {
         try {
             android.view.inputmethod.ExtractedTextRequest request =
                     new android.view.inputmethod.ExtractedTextRequest();
             request.hintMaxChars = 1024 * 1024;
             android.view.inputmethod.ExtractedText extracted = ic.getExtractedText(request, 0);
             if (extracted == null || extracted.text == null) return null;
-            return new KeyboardReturnPolicy.EditorSnapshot(
-                    extracted.text.toString(), extracted.startOffset,
+            return new EditorSnapshot(extracted.text.toString(), extracted.startOffset,
                     extracted.selectionStart, extracted.selectionEnd);
         } catch (Throwable t) {
             return null;
         }
     }
 
-    // Commits text that finished transcribing while no field was focused. Called
-    // from onStartInputView when an editor (and a live input connection) is
-    // available again.
-    private void flushPendingText() {
-        if (pendingCommitText == null || pendingCommitMayBeSent) return;
-        InputConnection ic = getCurrentInputConnection();
-        if (ic == null) return;
-        KeyboardReturnPolicy.InsertionResult insertion =
-                commitTranscribedText(ic, pendingCommitText);
-        if (insertion == KeyboardReturnPolicy.InsertionResult.ACCEPTED) {
-            pendingCommitText = null;
-            pendingCommitMayBeSent = false;
-            finishSwitchBack(true);
-        } else if (!KeyboardReturnPolicy.shouldAutoReplay(insertion)) {
-            pendingCommitMayBeSent = true;
-            pendingAutomaticSwitchBack = false;
+    private PendingDictationDraft readPendingDraft() {
+        try {
+            PendingDictationDraft restored = PendingDictationDraft.decode(pendingDraftFile.readFully());
+            if (restored == null) {
+                recoveryReadError = "Saved dictation is damaged. Discard it to remove it.";
+                Log.e(TAG, "pending dictation record is malformed");
+            }
+            return restored;
+        } catch (FileNotFoundException e) {
+            if (!pendingDraftArtifactsExist()) return null;
+            recoveryReadError = "Saved dictation could not be read. Discard it to remove it.";
+            Log.e(TAG, "pending dictation artifacts cannot be opened", e);
+            return null;
+        } catch (Throwable t) {
+            recoveryReadError = "Saved dictation could not be read. Discard it to remove it.";
+            Log.e(TAG, "could not read pending dictation", t);
+            return null;
         }
+    }
+
+    private boolean writePendingDraft(PendingDictationDraft draft) {
+        FileOutputStream output = null;
+        try {
+            output = pendingDraftFile.startWrite();
+            output.write(draft.encode());
+            pendingDraftFile.finishWrite(output);
+            output = null;
+            PendingDictationDraft check = PendingDictationDraft.decode(pendingDraftFile.readFully());
+            boolean matches = draft.sameAs(check);
+            if (matches) recoveryReadError = null;
+            return matches;
+        } catch (Throwable t) {
+            if (output != null) pendingDraftFile.failWrite(output);
+            Log.e(TAG, "could not persist pending dictation", t);
+            return false;
+        }
+    }
+
+    private boolean clearPendingDraft() {
+        try {
+            pendingDraftFile.delete();
+        } catch (Throwable t) {
+            Log.e(TAG, "could not delete pending dictation", t);
+        }
+        if (pendingDraftArtifactsExist()) {
+            recoveryMessage = "Could not clear saved dictation. It may already be inserted.";
+            renderRecovery();
+            return false;
+        }
+        pendingDraft = null;
+        recoveryReadError = null;
+        renderRecovery();
+        return true;
+    }
+
+    private boolean pendingDraftArtifactsExist() {
+        File base = pendingDraftFile.getBaseFile();
+        return base.exists() || new File(base.getPath() + ".bak").exists()
+                || new File(base.getPath() + ".new").exists();
+    }
+
+    private boolean hasUnresolvedDraft() {
+        return pendingDraft != null || recoveryReadError != null;
+    }
+
+    private void renderRecovery() {
+        if (recoveryPanel == null) return;
+        if (!hasUnresolvedDraft()) {
+            recoveryPanel.setVisibility(View.GONE);
+            return;
+        }
+        recoveryPanel.setVisibility(View.VISIBLE);
+        if (pendingDraft == null) {
+            if (!isRecording && statusView != null) statusView.setText(recoveryReadError);
+            insertButton.setVisibility(View.GONE);
+            copyButton.setVisibility(View.GONE);
+            discardButton.setVisibility(View.VISIBLE);
+            return;
+        }
+        String label = recoveryMessage != null ? recoveryMessage
+                : pendingDraft.mayAlreadyBeDelivered()
+                ? "Delivery is uncertain; this text may already be in the field"
+                : "Saved dictation";
+        if (!isRecording && statusView != null) statusView.setText(label);
+        insertButton.setText(pendingDraft.mayAlreadyBeDelivered()
+                ? R.string.dictation_insert_again : R.string.dictation_insert);
+        insertButton.setVisibility(isInsertButtonEnabled() ? View.VISIBLE : View.GONE);
+        copyButton.setVisibility(View.VISIBLE);
+        discardButton.setVisibility(View.VISIBLE);
+    }
+
+    private void insertPendingDraft() {
+        commitPendingDraft(true);
+        updateUiState();
+    }
+
+    private void copyPendingDraft() {
+        if (pendingDraft == null) return;
+        try {
+            android.content.ClipboardManager clipboard =
+                    (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (clipboard == null) throw new IllegalStateException("clipboard unavailable");
+            clipboard.setPrimaryClip(android.content.ClipData.newPlainText(
+                    "dictation", pendingDraft.recoveryText()));
+            recoveryMessage = "Dictation copied. Discard it when safe.";
+        } catch (Throwable t) {
+            recoveryMessage = "Could not copy dictation";
+            Log.w(TAG, "clipboard write failed", t);
+        }
+        renderRecovery();
+    }
+
+    private void discardPendingDraft() {
+        if (clearPendingDraft()) recoveryMessage = null;
+        updateUiState();
     }
 
     private void finishSwitchBack(boolean insertionAccepted) {
@@ -716,5 +874,10 @@ public class RustInputMethodService extends InputMethodService {
     /** "Record in background" is default ON; the marker file is the opt-out. */
     private boolean isStopOnHideEnabled() {
         return new File(getFilesDir(), "stop_on_hide").exists();
+    }
+
+    /** The recovery panel remains useful with Insert hidden: Copy and Discard stay available. */
+    private boolean isInsertButtonEnabled() {
+        return !new File(getFilesDir(), "no_insert_button").exists();
     }
 }

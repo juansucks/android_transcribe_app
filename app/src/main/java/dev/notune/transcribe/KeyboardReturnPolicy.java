@@ -42,6 +42,11 @@ final class KeyboardReturnPolicy {
             this.selectionEnd = selectionEnd;
         }
 
+        static boolean isConfirmedCommit(
+                EditorSnapshot before, EditorSnapshot after, String inserted) {
+            return before != null && after != null && after.isExactCommitOf(before, inserted);
+        }
+
         boolean isExactCommitOf(EditorSnapshot before, String inserted) {
             if (!isComparableTo(before)) return false;
             int start = Math.min(before.selectionStart, before.selectionEnd);
