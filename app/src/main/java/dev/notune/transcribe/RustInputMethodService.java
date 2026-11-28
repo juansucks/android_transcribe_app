@@ -89,6 +89,11 @@ public class RustInputMethodService extends InputMethodService {
     private Button insertButton;
     private Button copyButton;
     private Button discardButton;
+    private volatile long activeSessionId = 0;
+    private volatile boolean sessionTerminal = true;
+    private boolean retryAttempted = false;
+    private final DictationBuffer dictationBuffer = new DictationBuffer();
+    private volatile float sentencePauseSeconds = PieceJoiner.DEFAULT_SENTENCE_PAUSE_SECONDS;
 
     @Override
     public void onCreate() {
@@ -266,8 +271,7 @@ public class RustInputMethodService extends InputMethodService {
                         audioPauser.request(this);
                         pauseAudioActive = true;
                     }
-                    startRecording();
-                    updateRecordButtonUI(true);
+                    startDictation();
                 }
             });
 
@@ -303,7 +307,7 @@ public class RustInputMethodService extends InputMethodService {
      * long) transcription runs.
      */
     private void finishCapture() {
-        stopRecording();
+        stopDictation();
         releaseAudioFocus();
         updateRecordButtonUI(false);
     }
@@ -388,8 +392,7 @@ public class RustInputMethodService extends InputMethodService {
                     audioPauser.request(this);
                     pauseAudioActive = true;
                 }
-                startRecording();
-                updateRecordButtonUI(true);
+                startDictation();
             }
         }
     }
@@ -402,10 +405,10 @@ public class RustInputMethodService extends InputMethodService {
             if (isStopOnHideEnabled()) {
                 // Opt-in behavior: discard the recording when the keyboard hides.
                 try {
-                    cancelRecording();
+                    cancelRecording(activeSessionId);
                 } catch (Throwable t) {
                     Log.w(TAG, "cancelRecording failed, falling back to stopRecording", t);
-                    try { stopRecording(); } catch (Throwable ignored) { }
+                    try { stopRecording(activeSessionId); } catch (Throwable ignored) { }
                 }
                 updateRecordButtonUI(false);
             } else {
@@ -460,6 +463,31 @@ public class RustInputMethodService extends InputMethodService {
         inputActive = false;
     }
 
+    private void startDictation() {
+        // Keep the current result and retry identity until processing finishes.
+        if (!sessionTerminal) return;
+        activeSessionId = Math.max(activeSessionId + 1,
+                Math.max(1, android.os.SystemClock.elapsedRealtimeNanos()));
+        sessionTerminal = false;
+        retryAttempted = false;
+        dictationBuffer.reset(activeSessionId);
+        sentencePauseSeconds = readSentencePauseSeconds();
+        boolean started = false;
+        try { started = startRecording(activeSessionId); }
+        catch (Throwable t) { Log.e(TAG, "startRecording failed", t); }
+        if (started) {
+            updateRecordButtonUI(true);
+        } else {
+            sessionTerminal = true;
+            updateRecordButtonUI(false);
+        }
+    }
+
+    private void stopDictation() {
+        if (activeSessionId > 0) stopRecording(activeSessionId);
+        updateRecordButtonUI(false);
+    }
+
     private void updateRecordButtonUI(boolean recording) {
         isRecording = recording;
         // Keep the screen awake while recording so it never sleeps mid-capture
@@ -505,9 +533,59 @@ public class RustInputMethodService extends InputMethodService {
     // Native methods
     private native void initNative(RustInputMethodService service);
     private native void cleanupNative(RustInputMethodService self);
-    private native void startRecording();
-    private native void stopRecording();
-    private native void cancelRecording();
+    private native boolean startRecording(long sessionId);
+    private native boolean stopRecording(long sessionId);
+    private native boolean cancelRecording(long sessionId);
+    private native boolean retryRecording(long sessionId);
+
+    public void onDictationStatus(long sessionId, String status) {
+        if (sessionId != activeSessionId) return;
+        onStatusUpdate(status);
+    }
+
+    public void onAutoStop(long sessionId) {
+        if (sessionId != activeSessionId || sessionTerminal) return;
+        mainHandler.post(() -> {
+            if (sessionId == activeSessionId && isRecording) stopDictation();
+        });
+    }
+
+    public synchronized boolean onTranscriptPiece(long sessionId, long pieceSequence,
+                                                   String text, float pauseBeforeSeconds) {
+        return !sessionTerminal && dictationBuffer.accept(sessionId, pieceSequence, text,
+                pauseBeforeSeconds, sentencePauseSeconds);
+    }
+
+    public void onDictationComplete(long sessionId, int outcome, String text, String error) {
+        mainHandler.post(() -> finishDictation(sessionId, outcome, error));
+    }
+
+    private void finishDictation(long sessionId, int outcome, String error) {
+        if (sessionId != activeSessionId || sessionTerminal) return;
+        if (outcome == 1 && !retryAttempted) {
+            retryAttempted = true;
+            if (retryRecording(sessionId)) return;
+        }
+        sessionTerminal = true;
+        if (outcome != 0) {
+            dictationBuffer.discard();
+            updateRecordButtonUI(false);
+            releaseAudioFocus();
+            if (pendingSwitchBack) finishSwitchBack(false);
+            if (outcome == 1) cancelRecording(sessionId);
+            if (outcome != 2 && statusView != null) {
+                statusView.setText(error == null || error.isEmpty()
+                        ? "Dictation could not be completed" : "Error: " + error);
+            }
+            return;
+        }
+        String completed = dictationBuffer.finish(sessionId);
+        onTextTranscribed(completed);
+    }
+
+    public void onDictationLevel(long sessionId, float level) {
+        if (sessionId == activeSessionId) onAudioLevel(level);
+    }
 
     // Called from Rust
     public void onStatusUpdate(String status) {
@@ -879,5 +957,18 @@ public class RustInputMethodService extends InputMethodService {
     /** The recovery panel remains useful with Insert hidden: Copy and Discard stay available. */
     private boolean isInsertButtonEnabled() {
         return !new File(getFilesDir(), "no_insert_button").exists();
+    }
+
+    private float readSentencePauseSeconds() {
+        File file = new File(getFilesDir(), "pause_sentence_seconds");
+        if (!file.exists()) return PieceJoiner.DEFAULT_SENTENCE_PAUSE_SECONDS;
+        try (java.io.BufferedReader reader = new java.io.BufferedReader(
+                new java.io.FileReader(file))) {
+            float value = Float.parseFloat(reader.readLine());
+            return Float.isFinite(value) && value >= 1.5f && value <= 8.0f
+                    ? value : PieceJoiner.DEFAULT_SENTENCE_PAUSE_SECONDS;
+        } catch (Throwable t) {
+            return PieceJoiner.DEFAULT_SENTENCE_PAUSE_SECONDS;
+        }
     }
 }

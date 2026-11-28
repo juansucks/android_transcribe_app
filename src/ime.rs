@@ -25,10 +25,13 @@ pub unsafe extern "system" fn Java_dev_notune_transcribe_RustInputMethodService_
     service: JObject,
 ) {
     let mut guard = IME_STATE.lock().unwrap();
-    if guard
+    let owned = guard
         .as_ref()
-        .is_some_and(|s| env.is_same_object(&s.target_ref, &service).unwrap_or(false))
-    {
+        .is_some_and(|s| env.is_same_object(&s.target_ref, &service).unwrap_or(false));
+    if owned {
+        if let Some(state) = guard.as_mut() {
+            voice_session::cleanup_session(env, state);
+        }
         *guard = None;
     }
 }
@@ -37,32 +40,50 @@ pub unsafe extern "system" fn Java_dev_notune_transcribe_RustInputMethodService_
 pub unsafe extern "system" fn Java_dev_notune_transcribe_RustInputMethodService_startRecording(
     env: JNIEnv,
     _class: JClass,
-) {
+    session_id: jni::sys::jlong,
+) -> jni::sys::jboolean {
     let mut guard = IME_STATE.lock().unwrap();
     if let Some(state) = guard.as_mut() {
-        // The IME keyboard is manual tap-to-stop; no silence auto-stop.
-        voice_session::start_recording(env, state, false);
+        return voice_session::start_recording(env, state, session_id, false) as jni::sys::jboolean;
     }
+    0
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn Java_dev_notune_transcribe_RustInputMethodService_stopRecording(
     env: JNIEnv,
     _class: JClass,
-) {
+    session_id: jni::sys::jlong,
+) -> jni::sys::jboolean {
     let mut guard = IME_STATE.lock().unwrap();
     if let Some(state) = guard.as_mut() {
-        voice_session::stop_recording(env, state);
+        return voice_session::stop_recording(env, state, session_id) as jni::sys::jboolean;
     }
+    0
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn Java_dev_notune_transcribe_RustInputMethodService_cancelRecording(
     env: JNIEnv,
     _class: JClass,
-) {
+    session_id: jni::sys::jlong,
+) -> jni::sys::jboolean {
     let mut guard = IME_STATE.lock().unwrap();
     if let Some(state) = guard.as_mut() {
-        voice_session::cancel_recording(env, state);
+        return voice_session::cancel_recording(env, state, session_id) as jni::sys::jboolean;
     }
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_dev_notune_transcribe_RustInputMethodService_retryRecording(
+    env: JNIEnv,
+    _class: JClass,
+    session_id: jni::sys::jlong,
+) -> jni::sys::jboolean {
+    let mut guard = IME_STATE.lock().unwrap();
+    if let Some(state) = guard.as_mut() {
+        return voice_session::retry_recording(env, state, session_id) as jni::sys::jboolean;
+    }
+    0
 }
