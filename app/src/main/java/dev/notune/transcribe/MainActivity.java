@@ -99,6 +99,8 @@ public class MainActivity extends AppCompatActivity {
         if (!ModelStore.hasBuiltinModel(this)) {
             ((TextView) findViewById(R.id.text_models_desc)).setText(R.string.models_desc_no_builtin);
         }
+        findViewById(R.id.btn_vocab).setOnClickListener(v ->
+                startActivity(new Intent(this, VocabActivity.class)));
 
         benchButton = findViewById(R.id.btn_benchmark);
         benchResultText = findViewById(R.id.text_bench_result);
