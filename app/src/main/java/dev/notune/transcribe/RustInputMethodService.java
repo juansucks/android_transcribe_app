@@ -289,8 +289,7 @@ public class RustInputMethodService extends InputMethodService {
             spaceButton.setOnTouchListener((v, event) -> {
                 switch (event.getAction()) {
                     case MotionEvent.ACTION_DOWN:
-            });
-            backspaceButton.setOnClickListener(v -> deleteBackward());
+                        insertSpace();
                         mainHandler.postDelayed(spaceRepeatRunnable, REPEAT_INITIAL_DELAY);
                         return true;
                     case MotionEvent.ACTION_UP:
