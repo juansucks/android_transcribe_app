@@ -16,7 +16,7 @@ height="80">](https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%7B%2
 
 - **Voice input in any app:** Tap the microphone on the keyboard you already use (SwiftKey, etc.) or a website's voice search, and your speech is transcribed straight into the text field. The app registers as your device's speech-to-text provider.
 - **100% offline & private:** The Parakeet TDT model runs entirely on-device — no audio ever leaves your phone, and no network is required.
-- **Live Subtitles:** Real-time captions for any audio/video playing on your device.
+- **Live Subtitles:** Real-time captions for any audio/video playing on your device. Text and background color, opacity, effects (shadow, outline, raised, depressed), size, padding, corner radius and alignment are adjustable, or follow Android's caption preferences.
 - **Optional voice keyboard:** A built-in keyboard you can switch to for voice input wherever you prefer it.
 - **Supported Languages:** Bulgarian, Croatian, Czech, Danish, Dutch, English, Estonian, Finnish, French, German, Greek, Hungarian, Italian, Latvian, Lithuanian, Maltese, Polish, Portuguese, Romanian, Slovak, Slovenian, Spanish, Swedish, Russian, Ukrainian.
 - **Custom models:** Import any [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) GGUF model (Whisper, Nemotron streaming, Canary, more Parakeet variants, …) from a downloaded file — the app stays fully offline; downloads happen in your browser.
@@ -64,6 +64,8 @@ Prefer voice input as its own keyboard? Enable the **Offline Voice Input** keybo
 ### Live subtitles
 
 Tap **Start Live Subtitles** and choose *Share entire screen* to get real-time, on-device captions for any audio or video playing on your device.
+
+Use **Customize subtitle appearance** in settings to change how the overlay looks. A live preview shows each change, and a running overlay updates as you edit. Turn on **Use Android caption settings** to take color, background, effect and size from *Settings › Accessibility › Caption preferences* instead; padding, corners, weight and alignment stay as set in the app.
 
 **Advanced: skip the screen-capture dialog.** Android shows a "Start recording or casting?" consent dialog every time subtitles start. You can pre-approve it once via adb — after that, subtitles start instantly and the setting survives reboots (USB debugging can be turned off again afterwards):
 

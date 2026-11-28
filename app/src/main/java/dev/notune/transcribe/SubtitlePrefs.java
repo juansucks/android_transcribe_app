@@ -80,4 +80,29 @@ public final class SubtitlePrefs {
             Files.write(file.toPath(), value.getBytes(StandardCharsets.UTF_8));
         } catch (IOException ignored) { }
     }
+
+    private static final String STYLE_FILE = "subtitle_style";
+
+    /** The file holding the overlay appearance; watched by the running overlay. */
+    public static File styleFile(Context ctx) {
+        return new File(ctx.getFilesDir(), STYLE_FILE);
+    }
+
+    public static SubtitleStyle getStyle(Context ctx) {
+        File file = styleFile(ctx);
+        if (!file.exists()) return SubtitleStyle.defaults();
+        try {
+            return SubtitleStyle.parse(
+                    new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            return SubtitleStyle.defaults();
+        }
+    }
+
+    public static void setStyle(Context ctx, SubtitleStyle style) {
+        try {
+            Files.write(styleFile(ctx).toPath(),
+                    style.serialize().getBytes(StandardCharsets.UTF_8));
+        } catch (IOException ignored) { }
+    }
 }

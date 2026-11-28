@@ -16,6 +16,7 @@ import android.media.AudioRecord;
 import android.media.projection.MediaProjection;
 import android.media.projection.MediaProjectionManager;
 import android.os.Build;
+import android.os.FileObserver;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
@@ -25,6 +26,7 @@ import android.view.Gravity;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.WindowManager;
+import android.view.accessibility.CaptioningManager;
 import android.widget.Button;
 import android.widget.TextView;
 import android.widget.LinearLayout;
@@ -60,6 +62,9 @@ public class LiveSubtitleService extends Service {
     private View mOverlayView;
     private TextView mSubtitleText;
     private Handler mMainHandler;
+    private FileObserver mStyleObserver;
+    private CaptioningManager mCaptioning;
+    private CaptioningManager.CaptioningChangeListener mCaptioningListener;
 
     /** Capturing other apps' audio (AudioPlaybackCapture) needs Android 10. */
     public static boolean isSupported() {
@@ -187,6 +192,8 @@ public class LiveSubtitleService extends Service {
         mMaxLines = SubtitlePrefs.getMaxLines(this);
         mSubtitleText = mOverlayView.findViewById(R.id.subs_text);
         mSubtitleText.setText(R.string.subs_waiting);
+        applySubtitleStyle();
+        watchSubtitleStyle();
 
         // Translation session init: "auto" preserves the recognized language;
         // an explicit target enables ordered on-device translation.
@@ -277,7 +284,66 @@ public class LiveSubtitleService extends Service {
         });
     }
 
+    private void applySubtitleStyle() {
+        if (mOverlayView == null) return;
+        View card = mOverlayView.findViewById(R.id.subs_card);
+        View closeBtn = mOverlayView.findViewById(R.id.btn_close_subs);
+        SubtitleStyleApplier.apply(this, SubtitlePrefs.getStyle(this), card,
+                (SubtitleTextView) mSubtitleText, closeBtn);
+        mSubtitleText.requestLayout();
+    }
+
+    /**
+     * Restyles the running overlay when the appearance settings are saved or,
+     * if they follow the system, when the Android caption settings change.
+     */
+    private void watchSubtitleStyle() {
+        unwatchSubtitleStyle();
+        final String name = SubtitlePrefs.styleFile(this).getName();
+        mStyleObserver = new FileObserver(getFilesDir().getPath(),
+                FileObserver.CLOSE_WRITE | FileObserver.MOVED_TO) {
+            @Override
+            public void onEvent(int event, String path) {
+                if (name.equals(path)) mMainHandler.post(() -> applySubtitleStyle());
+            }
+        };
+        mStyleObserver.startWatching();
+
+        mCaptioning = SystemCaptionStyle.manager(this);
+        if (mCaptioning != null) {
+            mCaptioningListener = new CaptioningManager.CaptioningChangeListener() {
+                @Override
+                public void onUserStyleChanged(CaptioningManager.CaptionStyle userStyle) {
+                    restyleIfFollowingSystem();
+                }
+
+                @Override
+                public void onFontScaleChanged(float fontScale) {
+                    restyleIfFollowingSystem();
+                }
+            };
+            mCaptioning.addCaptioningChangeListener(mCaptioningListener);
+        }
+    }
+
+    private void restyleIfFollowingSystem() {
+        if (SubtitlePrefs.getStyle(this).useSystem) applySubtitleStyle();
+    }
+
+    private void unwatchSubtitleStyle() {
+        if (mStyleObserver != null) {
+            mStyleObserver.stopWatching();
+            mStyleObserver = null;
+        }
+        if (mCaptioning != null && mCaptioningListener != null) {
+            mCaptioning.removeCaptioningChangeListener(mCaptioningListener);
+        }
+        mCaptioning = null;
+        mCaptioningListener = null;
+    }
+
     private void removeOverlay() {
+        unwatchSubtitleStyle();
         if (mOverlayView != null && mWindowManager != null) {
             mWindowManager.removeView(mOverlayView);
             mOverlayView = null;

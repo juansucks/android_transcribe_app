@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="subtitle_style_title">Subtitle appearance</string>
+    <string name="btn_subtitle_style">Customize subtitle appearance</string>
+    <string name="subtitle_style_preview_text">This is how live subtitles will look.</string>
+
+    <string name="subtitle_style_system">Use Android caption settings</string>
+    <string name="subtitle_style_system_desc">Take text color, background, effect and size from the system caption preferences. Padding, corners, weight and alignment stay as set here.</string>
+    <string name="subtitle_style_open_system">Open Android caption settings</string>
+    <string name="subtitle_style_no_system_settings">Caption settings are not available on this device</string>
+
+    <string name="subtitle_style_text_color">Text color</string>
+    <string name="subtitle_style_text_opacity">Text opacity: %1$d%%</string>
+    <string name="subtitle_style_bg_color">Background color</string>
+    <string name="subtitle_style_bg_opacity">Background opacity: %1$d%%</string>
+    <string name="subtitle_style_effect">Text effect</string>
+    <string name="subtitle_style_effect_color">Effect color</string>
+    <string name="subtitle_style_text_size">Text size: %1$d sp</string>
+    <string name="subtitle_style_padding">Padding: %1$d dp</string>
+    <string name="subtitle_style_corner">Corner radius: %1$d dp</string>
+    <string name="subtitle_style_bold">Bold text</string>
+    <string name="subtitle_style_align">Alignment</string>
+    <string name="subtitle_style_reset">Reset to defaults</string>
+    <string name="subtitle_style_hex_description">Color as hex, for example #FFEB3B</string>
+
+    <!-- Same order as SubtitleStyle.Effect and SubtitleStyle.Align -->
+    <string-array name="subtitle_style_effects">
+        <item>None</item>
+        <item>Shadow</item>
+        <item>Outline</item>
+        <item>Raised</item>
+        <item>Depressed</item>
+    </string-array>
+    <string-array name="subtitle_style_aligns">
+        <item>Left</item>
+        <item>Center</item>
+        <item>Right</item>
+    </string-array>
+</resources>

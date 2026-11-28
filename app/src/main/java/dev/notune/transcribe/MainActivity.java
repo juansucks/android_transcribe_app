@@ -153,6 +153,9 @@ public class MainActivity extends AppCompatActivity {
             SubtitlePrefs.setMaxLines(this, lines);
         });
 
+        findViewById(R.id.btn_subtitle_style).setOnClickListener(v ->
+                startActivity(new Intent(this, SubtitleStyleActivity.class)));
+
         RadioGroup themeGroup = findViewById(R.id.rg_theme);
         switch (ThemePrefs.getMode(this)) {
             case AppCompatDelegate.MODE_NIGHT_NO:
