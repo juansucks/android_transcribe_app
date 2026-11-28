@@ -56,6 +56,7 @@ public class RustInputMethodService extends InputMethodService {
     private Handler mainHandler;
     private boolean isRecording = false;
     private boolean pendingSwitchBack = false;
+    private boolean pendingAutomaticSwitchBack = false;
     private String lastStatus = "Initializing...";
     // Key repeat settings
     private static final long REPEAT_INITIAL_DELAY = 400; // ms before repeat starts
@@ -82,6 +83,9 @@ public class RustInputMethodService extends InputMethodService {
     // process audio. Flushed from onStartInputView once a field is focused
     // again so the text is never lost.
     private String pendingCommitText = null;
+    // A commit that threw or changed readable text unexpectedly may already
+    // have reached the editor. Keep it for recovery, but never replay it.
+    private boolean pendingCommitMayBeSent = false;
 
     @Override
     public void onCreate() {
@@ -501,8 +505,7 @@ public class RustInputMethodService extends InputMethodService {
             lastStatus = status;
             updateUiState();
             if (pendingSwitchBack && status.startsWith("Error")) {
-                pendingSwitchBack = false;
-                switchAwayFromVoiceKeyboard();
+                finishSwitchBack(false);
             }
             if (status != null && status.startsWith("Error")) {
                 releaseAudioFocus();
@@ -559,35 +562,35 @@ public class RustInputMethodService extends InputMethodService {
                 if (statusView != null) statusView.setText(R.string.voice_no_speech);
                 releaseAudioFocus();
                 if (pendingSwitchBack) {
-                    pendingSwitchBack = false;
-                    switchAwayFromVoiceKeyboard();
+                    finishSwitchBack(false);
                 }
                 return;
             }
             String committed = text + " ";
+            pendingAutomaticSwitchBack = isSwitchBackEnabled();
             InputConnection ic = getCurrentInputConnection();
+            KeyboardReturnPolicy.InsertionResult insertion =
+                    KeyboardReturnPolicy.InsertionResult.NOT_SENT;
             if (inputActive && ic != null) {
-                commitTranscribedText(ic, committed);
-            } else {
-                // No editor is focused right now (common on long transcribes where
-                // a web field in Firefox/Gemini dropped focus while we processed
-                // audio). Committing now would be silently dropped, so defer the
-                // text until a field is focused again instead of losing it.
+                insertion = commitTranscribedText(ic, committed);
+            }
+            if (insertion != KeyboardReturnPolicy.InsertionResult.ACCEPTED) {
+                // Preserve unconfirmed text. Only a commit known not to have been
+                // sent may be replayed when an editor gains focus again.
                 pendingCommitText = committed;
+                pendingCommitMayBeSent =
+                        insertion == KeyboardReturnPolicy.InsertionResult.POSSIBLY_SENT;
+                if (pendingCommitMayBeSent) pendingAutomaticSwitchBack = false;
             }
             releaseAudioFocus();
             updateRecordButtonUI(false);
             if (statusView != null) statusView.setText(R.string.ime_tap_to_record);
-            if (pendingSwitchBack) {
-                pendingSwitchBack = false;
-                switchAwayFromVoiceKeyboard();
-            }
+            finishSwitchBack(insertion == KeyboardReturnPolicy.InsertionResult.ACCEPTED);
         });
     }
 
-    // Commits transcribed text into the active input connection, optionally
-    // selecting it afterwards (select_transcription setting).
-    private void commitTranscribedText(InputConnection ic, String committed) {
+    /** Fits dictated text to the field kind and the text around the cursor. */
+    private String fitToEditor(InputConnection ic, String text) {
         EditorInfo editor = getCurrentInputEditorInfo();
         TextFitter.FieldKind kind = FieldKinds.of(editor);
         CharSequence before = null;
@@ -605,19 +608,66 @@ public class RustInputMethodService extends InputMethodService {
             try { caps = ic.getCursorCapsMode(requestedCaps); }
             catch (RuntimeException ignored) { }
         }
-        committed = TextFitter.fit(committed, before, after, kind, caps).inserted();
-        ic.commitText(committed, 1);
+        return TextFitter.fit(text, before, after, kind, caps).inserted();
+    }
 
-        if (!pendingSwitchBack && new File(getFilesDir(), "select_transcription").exists()) {
-            android.view.inputmethod.ExtractedText et = ic.getExtractedText(
-                new android.view.inputmethod.ExtractedTextRequest(), 0);
-            if (et != null) {
-                int end = et.startOffset + et.selectionStart;
+    // Commits transcribed text into the active input connection, optionally
+    // selecting it afterwards (select_transcription setting).
+    private KeyboardReturnPolicy.InsertionResult commitTranscribedText(
+            InputConnection ic, String committed) {
+        committed = fitToEditor(ic, committed);
+        KeyboardReturnPolicy.EditorSnapshot before = readEditorSnapshot(ic);
+        boolean commitReturned;
+        try {
+            commitReturned = ic.commitText(committed, 1);
+        } catch (Throwable t) {
+            Log.w(TAG, "Text insertion may have reached the editor", t);
+            return KeyboardReturnPolicy.classifyInsertion(
+                    false, true, before, null, committed);
+        }
+
+        if (!commitReturned) Log.w(TAG, "Editor rejected transcribed text");
+        KeyboardReturnPolicy.EditorSnapshot after = readEditorSnapshot(ic);
+        KeyboardReturnPolicy.InsertionResult result =
+                KeyboardReturnPolicy.classifyInsertion(
+                        commitReturned, false, before, after, committed);
+        if (result == KeyboardReturnPolicy.InsertionResult.POSSIBLY_SENT) {
+            Log.w(TAG, "Editor did not confirm transcribed text");
+            return result;
+        }
+        if (result == KeyboardReturnPolicy.InsertionResult.NOT_SENT) {
+            return result;
+        }
+
+        if (!pendingSwitchBack && !pendingAutomaticSwitchBack
+                && after != null
+                && new File(getFilesDir(), "select_transcription").exists()) {
+            try {
+                if (!after.hasValidSelection()) return result;
+                int end = after.globalSelectionStart();
                 int start = end - committed.length();
                 if (start >= 0) {
                     ic.setSelection(start, end);
                 }
+            } catch (Throwable t) {
+                Log.w(TAG, "Could not select transcribed text", t);
             }
+        }
+        return result;
+    }
+
+    private KeyboardReturnPolicy.EditorSnapshot readEditorSnapshot(InputConnection ic) {
+        try {
+            android.view.inputmethod.ExtractedTextRequest request =
+                    new android.view.inputmethod.ExtractedTextRequest();
+            request.hintMaxChars = 1024 * 1024;
+            android.view.inputmethod.ExtractedText extracted = ic.getExtractedText(request, 0);
+            if (extracted == null || extracted.text == null) return null;
+            return new KeyboardReturnPolicy.EditorSnapshot(
+                    extracted.text.toString(), extracted.startOffset,
+                    extracted.selectionStart, extracted.selectionEnd);
+        } catch (Throwable t) {
+            return null;
         }
     }
 
@@ -625,13 +675,29 @@ public class RustInputMethodService extends InputMethodService {
     // from onStartInputView when an editor (and a live input connection) is
     // available again.
     private void flushPendingText() {
-        if (pendingCommitText == null) return;
+        if (pendingCommitText == null || pendingCommitMayBeSent) return;
         InputConnection ic = getCurrentInputConnection();
-        if (ic != null) {
-            commitTranscribedText(ic, pendingCommitText);
+        if (ic == null) return;
+        KeyboardReturnPolicy.InsertionResult insertion =
+                commitTranscribedText(ic, pendingCommitText);
+        if (insertion == KeyboardReturnPolicy.InsertionResult.ACCEPTED) {
             pendingCommitText = null;
+            pendingCommitMayBeSent = false;
+            finishSwitchBack(true);
+        } else if (!KeyboardReturnPolicy.shouldAutoReplay(insertion)) {
+            pendingCommitMayBeSent = true;
+            pendingAutomaticSwitchBack = false;
         }
     }
+
+    private void finishSwitchBack(boolean insertionAccepted) {
+        if (!KeyboardReturnPolicy.shouldSwitch(
+                pendingSwitchBack, pendingAutomaticSwitchBack, insertionAccepted)) return;
+        pendingSwitchBack = false;
+        pendingAutomaticSwitchBack = false;
+        switchAwayFromVoiceKeyboard();
+    }
+
     public void onAudioLevel(float level) {
         if (micLevelView != null) {
             mainHandler.post(() -> micLevelView.setLevel(level));
@@ -640,6 +706,11 @@ public class RustInputMethodService extends InputMethodService {
 
     private boolean isPauseAudioEnabled() {
         return new File(getFilesDir(), "pause_audio").exists();
+    }
+
+    /** Automatic return is default ON; the marker file is the opt-out. */
+    private boolean isSwitchBackEnabled() {
+        return !new File(getFilesDir(), "no_switch_back").exists();
     }
 
     /** "Record in background" is default ON; the marker file is the opt-out. */
