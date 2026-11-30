@@ -15,6 +15,7 @@ import android.widget.ImageButton;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.RadioButton;
+import android.widget.RadioGroup;
 import android.widget.Spinner;
 import android.widget.TextView;
 
@@ -47,12 +48,24 @@ import java.util.Locale;
  * other settings), read by the Rust engine loader:
  *   - {@code active_model}: see {@link ModelStore}.
  *   - {@code model_language}: optional language hint for GGUF models.
+ *   - {@code model_translate}: the speech model translates to English.
+ *
+ * Translation is configured here for both methods (one target, one method):
+ *   - on-device (ML Kit): {@link SubtitlePrefs#setTranslationTarget}, live
+ *     subtitles only;
+ *   - speech model: the {@code model_translate} marker, English only.
+ *   - {@code translation_method}: which method the screen shows; only read by
+ *     this screen.
+ * Only one method is active at a time.
  */
 public class ModelsActivity extends AppCompatActivity {
     private static final String TAG = "ModelsActivity";
     private static final int REQ_PICK_MODEL = 301;
     /** Keep this much free space beyond the model file itself. */
     private static final long FREE_SPACE_MARGIN = 64L * 1024 * 1024;
+
+    private static final String METHOD_ONDEVICE = "ondevice";
+    private static final String METHOD_MODEL = "model";
 
     static {
         try {
@@ -104,6 +117,17 @@ public class ModelsActivity extends AppCompatActivity {
     private Button importButton;
     private Spinner languageSpinner;
 
+    // Translation
+    private Spinner translationSpinner;
+    private RadioGroup translationMethodGroup;
+    private View translationProgressArea;
+    private List<String> translationTags = new ArrayList<>();
+    /** The target in effect; the spinner's selection callbacks compare against it. */
+    private String committedTarget = SubtitleTranslationTargets.AUTO;
+    private boolean bindingTranslation;
+    private boolean preparingTranslation;
+    private OnDeviceSubtitleTranslator packPreloader;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -132,18 +156,19 @@ public class ModelsActivity extends AppCompatActivity {
         }
 
         setupLanguageSpinner();
+        setupTranslation();
         setupThreadsSpinner();
 
-        com.google.android.material.materialswitch.MaterialSwitch translateSwitch =
-                findViewById(R.id.switch_translate);
-        translateSwitch.setChecked(!readConfig("model_translate").isEmpty());
-        translateSwitch.setOnCheckedChangeListener((btn, checked) -> {
-            writeConfig("model_translate", checked ? "1" : "");
-            setStatus(getString(R.string.models_loading));
-            reloadModelNative(this);
-        });
-
         refreshList();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (packPreloader != null) {
+            packPreloader.cancelAll();
+            packPreloader = null;
+        }
+        super.onDestroy();
     }
 
     // --- Language selection -------------------------------------------------
@@ -198,6 +223,187 @@ public class ModelsActivity extends AppCompatActivity {
             public void onNothingSelected(AdapterView<?> parent) {
             }
         });
+    }
+
+    // --- Translation --------------------------------------------------------
+
+    private void setupTranslation() {
+        translationSpinner = findViewById(R.id.spinner_translation_target);
+        translationMethodGroup = findViewById(R.id.rg_translation_method);
+        translationProgressArea = findViewById(R.id.translation_progress_area);
+
+        bindingTranslation = true;
+        translationMethodGroup.check(isModelMethod()
+                ? R.id.rb_translation_model : R.id.rb_translation_ondevice);
+        bindingTranslation = false;
+        populateTranslationSpinner();
+
+        translationMethodGroup.setOnCheckedChangeListener((group, checkedId) -> {
+            if (bindingTranslation || preparingTranslation) return;
+            boolean model = checkedId == R.id.rb_translation_model;
+            if (model == isModelMethod()) return;
+
+            // Only one method is active: switching turns the other one off
+            // and starts from "Off".
+            writeConfig("translation_method", model ? METHOD_MODEL : METHOD_ONDEVICE);
+            if (model) {
+                SubtitlePrefs.setTranslationTarget(this, SubtitleTranslationTargets.AUTO);
+            } else if (!readConfig("model_translate").isEmpty()) {
+                writeConfig("model_translate", "");
+                setStatus(getString(R.string.models_loading));
+                reloadModelNative(this);
+            }
+            populateTranslationSpinner();
+        });
+
+        translationSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                if (bindingTranslation || preparingTranslation) return;
+                if (position < 0 || position >= translationTags.size()) return;
+                String tag = translationTags.get(position);
+                if (tag.equals(committedTarget)) return;
+
+                if (isModelMethod()) {
+                    // The speech model only translates to English: on or off.
+                    writeConfig("model_translate",
+                            SubtitleTranslationTargets.AUTO.equals(tag) ? "" : "1");
+                    committedTarget = tag;
+                    snackbar(getString(R.string.models_translation_saved));
+                    setStatus(getString(R.string.models_loading));
+                    reloadModelNative(ModelsActivity.this);
+                } else if (SubtitleTranslationTargets.AUTO.equals(tag)) {
+                    SubtitlePrefs.setTranslationTarget(ModelsActivity.this, tag);
+                    committedTarget = tag;
+                    snackbar(getString(R.string.models_translation_saved));
+                } else {
+                    prepareLanguagePack(tag);
+                }
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {
+            }
+        });
+    }
+
+    /**
+     * Which method the screen shows. With no stored choice (settings from an
+     * older version), it follows whatever is active.
+     */
+    private boolean isModelMethod() {
+        String stored = readConfig("translation_method");
+        if (METHOD_MODEL.equals(stored)) return true;
+        if (METHOD_ONDEVICE.equals(stored)) return false;
+        return SubtitleTranslationTargets.AUTO.equals(SubtitlePrefs.getTranslationTarget(this))
+                && !readConfig("model_translate").isEmpty();
+    }
+
+    /** The target that is in effect for the shown method. */
+    private String activeTarget(boolean modelMethod) {
+        if (modelMethod) {
+            return readConfig("model_translate").isEmpty()
+                    ? SubtitleTranslationTargets.AUTO : "en";
+        }
+        return SubtitlePrefs.getTranslationTarget(this);
+    }
+
+    /** Fills the target spinner for the shown method: Off + English, or Off + every ML Kit language. */
+    private void populateTranslationSpinner() {
+        boolean modelMethod = isModelMethod();
+        List<String> tags = new ArrayList<>();
+        if (modelMethod) {
+            tags.add(SubtitleTranslationTargets.AUTO);
+            tags.add("en");
+        } else {
+            tags.addAll(SubtitleTranslationTargets.getTags());
+        }
+
+        List<String> labels = new ArrayList<>(tags.size());
+        for (String tag : tags) {
+            labels.add(SubtitleTranslationTargets.AUTO.equals(tag)
+                    ? getString(R.string.models_translation_off)
+                    : Locale.forLanguageTag(tag).getDisplayName() + " (" + tag + ")");
+        }
+
+        String active = activeTarget(modelMethod);
+        int selection = Math.max(0, tags.indexOf(active));
+
+        bindingTranslation = true;
+        translationTags = tags;
+        committedTarget = tags.get(selection);
+        ArrayAdapter<String> adapter = new ArrayAdapter<>(
+                this, android.R.layout.simple_spinner_item, labels);
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        translationSpinner.setAdapter(adapter);
+        translationSpinner.setSelection(selection, false);
+        bindingTranslation = false;
+    }
+
+    /**
+     * Downloads the ML Kit language pack for {@code targetTag} before the
+     * choice is saved, so subtitles don't start without it. The speech
+     * model's language, when set, is the source; otherwise English is used so
+     * the target pack is fetched (ML Kit prepares other source packs when a
+     * different language is detected).
+     */
+    private void prepareLanguagePack(String targetTag) {
+        String targetCode = SubtitleTranslationTargets.mlKitCode(targetTag);
+        if (targetCode == null) {
+            restoreTranslationSelection();
+            return;
+        }
+        String sourceCode = SubtitleTranslationTargets.mlKitCode(readConfig("model_language"));
+        if (sourceCode == null) sourceCode = SubtitleTranslationTargets.mlKitCode("en");
+
+        setTranslationBusy(true);
+        if (packPreloader == null) {
+            packPreloader = new OnDeviceSubtitleTranslator();
+        }
+        packPreloader.prepareModel(sourceCode, targetCode,
+                new OnDeviceSubtitleTranslator.ModelDownloadCallback() {
+                    @Override
+                    public void onReady() {
+                        if (isFinishing() || isDestroyed()) return;
+                        finishLanguagePack(targetTag, true);
+                    }
+
+                    @Override
+                    public void onFailure(Throwable error) {
+                        Log.w(TAG, "Could not download translation model for " + targetTag, error);
+                        if (isFinishing() || isDestroyed()) return;
+                        finishLanguagePack(targetTag, false);
+                    }
+                });
+    }
+
+    private void finishLanguagePack(String targetTag, boolean success) {
+        setTranslationBusy(false);
+        if (success) {
+            SubtitlePrefs.setTranslationTarget(this, targetTag);
+            committedTarget = targetTag;
+            snackbar(getString(R.string.models_translation_saved));
+        } else {
+            restoreTranslationSelection();
+            snackbar(getString(R.string.subtitle_translation_download_failed));
+        }
+    }
+
+    private void restoreTranslationSelection() {
+        bindingTranslation = true;
+        translationSpinner.setSelection(
+                Math.max(0, translationTags.indexOf(committedTarget)), false);
+        bindingTranslation = false;
+    }
+
+    /** Locks the translation controls and shows progress while a pack downloads. */
+    private void setTranslationBusy(boolean busy) {
+        preparingTranslation = busy;
+        translationSpinner.setEnabled(!busy);
+        for (int i = 0; i < translationMethodGroup.getChildCount(); i++) {
+            translationMethodGroup.getChildAt(i).setEnabled(!busy);
+        }
+        translationProgressArea.setVisibility(busy ? View.VISIBLE : View.GONE);
     }
 
     // --- Inference threads --------------------------------------------------
