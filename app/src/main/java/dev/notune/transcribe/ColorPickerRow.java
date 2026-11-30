@@ -3,6 +3,7 @@ package dev.notune.transcribe;
 import android.content.Context;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
 import android.text.Editable;
 import android.text.InputFilter;
 import android.text.InputType;
@@ -58,8 +59,14 @@ public class ColorPickerRow extends HorizontalScrollView {
         }
 
         hex = new EditText(context);
-        hex.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-                | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
+        // Plain text, not a password-type field: the system treats password
+        // fields as sensitive content and can black out the whole window in
+        // screenshots and screen sharing (Android 15+).
+        hex.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        hex.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            hex.setContentSensitivity(View.CONTENT_SENSITIVITY_NOT_SENSITIVE);
+        }
         hex.setFilters(new InputFilter[]{new InputFilter.LengthFilter(7),
                 new InputFilter.AllCaps()});
         hex.setSingleLine(true);

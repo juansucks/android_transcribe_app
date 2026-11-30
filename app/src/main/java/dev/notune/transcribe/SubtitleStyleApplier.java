@@ -2,12 +2,15 @@ package dev.notune.transcribe;
 
 import android.content.Context;
 import android.content.res.ColorStateList;
+import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.ImageView;
+
+import androidx.core.graphics.ColorUtils;
 
 /** Applies a {@link SubtitleStyle} to the subtitle card layout. The overlay and the settings preview share it. */
 final class SubtitleStyleApplier {
@@ -35,8 +38,18 @@ final class SubtitleStyleApplier {
         text.setEffect(s.effect, s.effectColor, density);
 
         if (closeButton instanceof ImageView) {
-            ((ImageView) closeButton).setImageTintList(ColorStateList.valueOf(s.textArgb()));
+            // The button sits on the card, so it follows the card's color,
+            // not the text's: black on a light card, white on a dark one.
+            ((ImageView) closeButton).setImageTintList(
+                    ColorStateList.valueOf(contrastingColor(s.bgColor)));
         }
+    }
+
+    /** Black or white, whichever stands out more against {@code rgb} (0xRRGGBB). */
+    static int contrastingColor(int rgb) {
+        int opaque = 0xFF000000 | (rgb & 0xFFFFFF);
+        // 0.179 is where black and white give the same contrast ratio.
+        return ColorUtils.calculateLuminance(opaque) > 0.179 ? Color.BLACK : Color.WHITE;
     }
 
     private static int gravityOf(SubtitleStyle.Align align) {

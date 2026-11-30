@@ -29,4 +29,15 @@
              result themselves (SwiftKey) lose it much more often. -->
         <item name="android:windowSoftInputMode">stateUnspecified</item>
     </style>
+
+    <!-- LiveSubtitleActivity: no UI, only the permission flow, so it must not
+         flash a blank screen or animate. -->
+    <style name="AppTheme.Trampoline">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowContentOverlay">@null</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:backgroundDimEnabled">false</item>
+        <item name="android:windowAnimationStyle">@null</item>
+    </style>
 </resources>

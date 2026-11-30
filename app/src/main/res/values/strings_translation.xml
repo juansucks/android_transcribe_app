@@ -9,4 +9,17 @@
     <string name="subs_translation_unavailable">Subtitle translation isn’t available on this device; showing the original language.</string>
     <string name="subtitle_translation_downloading">Downloading...</string>
     <string name="subtitle_translation_download_failed">Couldn’t download the translation model. Check your internet connection and try again.</string>
+
+    <!-- Speech models -> Language: one translation setting for both methods -->
+    <string name="models_translation_section">Translation</string>
+    <string name="models_translation_desc">Translate speech into another language. “Off” keeps the language that was spoken.</string>
+    <string name="models_translation_target">Translate to</string>
+    <string name="models_translation_off">Off (original language)</string>
+    <string name="models_translation_method">Method</string>
+    <string name="models_translation_ondevice">On-device (Google Play services)</string>
+    <string name="models_translation_ondevice_desc">Any language, live subtitles only. Downloads a small language pack on first use; after that it runs on-device and works offline.</string>
+    <string name="models_translation_model">Speech model</string>
+    <string name="models_translation_model_desc">English only, and only for models that support it (e.g. Whisper). Applies to all transcription, including voice input and live subtitles.</string>
+    <string name="models_translation_downloading">Downloading language pack…</string>
+    <string name="models_translation_saved">Translation saved</string>
 </resources>

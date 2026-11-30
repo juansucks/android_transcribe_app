@@ -1,7 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- forceDarkAllowed=false: the system's force-dark must not recolor the
+     subtitles; their colors are the user's own setting. -->
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
+    android:forceDarkAllowed="false"
     android:padding="12dp">
 
     <!-- Background, padding, text look and effects are set at runtime from

@@ -65,10 +65,12 @@
             android:configChanges="orientation|keyboardHidden|screenSize"
             android:exported="false" />
 
-        <!-- Live Subtitles Activity (for permissions) -->
+        <!-- Live Subtitles Activity: no UI. Runs the permission flow (overlay
+             permission, screen-capture consent) and starts the service. -->
         <activity
             android:name=".LiveSubtitleActivity"
-            android:theme="@style/AppTheme"
+            android:theme="@style/AppTheme.Trampoline"
+            android:configChanges="orientation|keyboardHidden|screenSize"
             android:excludeFromRecents="true"
             android:launchMode="singleInstance"
             android:exported="false" />
