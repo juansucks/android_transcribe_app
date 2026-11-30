@@ -1,9 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- forceDarkAllowed=false: the system's force-dark must not recolor the
-     subtitles; their colors are the user's own setting. -->
+<!-- android:theme: the overlay window takes its force-dark decision from the
+     theme of this root view's context (see values/styles_overlay.xml).
+     forceDarkAllowed=false on the view is a second guard. -->
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
+    android:theme="@style/OverlayTheme"
     android:forceDarkAllowed="false"
     android:padding="12dp">
 

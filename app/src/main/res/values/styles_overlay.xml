@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Theme for the live-subtitle overlay window. A service's default theme is
+         a light one, so with the device in dark mode the system applies
+         force-dark to the overlay window and recolors the card and text.
+         The subtitle colors are the user's own setting: dark theme, no
+         force-dark. -->
+    <style name="OverlayTheme" parent="@android:style/Theme.DeviceDefault">
+        <item name="android:forceDarkAllowed">false</item>
+    </style>
+</resources>
